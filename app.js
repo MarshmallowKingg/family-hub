@@ -1,7 +1,7 @@
 /* Family Hub — single-page app. Vanilla JS, no build step. */
 (function () {
   "use strict";
-  const APP_VERSION = "26"; // bump with version.json on every release so kiosks reload themselves
+  const APP_VERSION = "27"; // bump with version.json on every release so kiosks reload themselves
   const C = window.HUB_CONFIG;
   const FN_DEFAULT = { calendar: "icloud-calendar", travel: "travel", energy: "energy", charge: "charge-tick", octopus: "octopus" };
   const fn = (k) => (C.FUNCTIONS && C.FUNCTIONS[k]) || FN_DEFAULT[k];
@@ -375,13 +375,14 @@
   document.addEventListener("change", async (e) => {
     if (e.target.id !== "photoIn") return;
     const files = [...e.target.files]; if (!files.length) return;
-    let done = 0, failed = 0;
+    let done = 0, failed = 0, lastErr = "";
     for (const f of files) {
       $("#upMsg").textContent = `Uploading ${done + failed + 1} of ${files.length}…`;
-      try { await DB.addPhoto(await shrink(f, DB.mode === "demo" ? 800 : 2048)); done++; } catch (err) { console.warn(err); failed++; }
+      try { await DB.addPhoto(await shrink(f, DB.mode === "demo" ? 800 : 2048)); done++; } catch (err) { console.warn(err); failed++; lastErr = err.message || String(err); }
     }
     toast(`Added ${done} photo${done === 1 ? "" : "s"}${failed ? ` · ${failed} failed` : ""}`);
-    S.photoList = null; render();
+    S.photoList = null; await render();
+    if (failed && $("#upMsg")) { $("#upMsg").className = "err"; $("#upMsg").textContent = `Upload failed: ${lastErr}`; }
   });
 
   async function viewList(list, mini) {
