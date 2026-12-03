@@ -87,8 +87,72 @@ async function autoSchedule(log: string[]) {
   } catch (e) { log.push("free feed unavailable: " + e); }
 }
 
+// ---- "Charge battery with car": mirror Intelligent Octopus Go's car smart-charge slots as battery charge windows
+const KRAKEN = "https://api.oegb-kraken.energy/v1/graphql/";
+let kraken: { token: string; at: number } | null = null;
+async function gql(query: string, auth = true): Promise<any> {
+  if (auth && (!kraken || Date.now() - kraken.at > 50 * 60_000)) {
+    const t = await gql(`mutation { obtainKrakenToken(input: { APIKey: ${JSON.stringify(env("OCTOPUS_API_KEY"))} }) { token } }`, false);
+    if (!t?.data?.obtainKrakenToken?.token) throw new Error("Octopus login failed");
+    kraken = { token: t.data.obtainKrakenToken.token, at: Date.now() };
+  }
+  const r = await fetch(KRAKEN, { method: "POST", signal: AbortSignal.timeout(12000),
+    headers: { "Content-Type": "application/json", ...(auth && kraken ? { Authorization: `JWT ${kraken.token}` } : {}) },
+    body: JSON.stringify({ query }) });
+  return r.json();
+}
+async function carSlots(): Promise<{ start: string; end: string }[]> {
+  const acct = JSON.stringify(env("OCTOPUS_ACCOUNT"));
+  const d = await gql(`query { devices(accountNumber: ${acct}) { id deviceType __typename } }`);
+  const dev = (d?.data?.devices || []).find((x: any) => /VEHICLE|CHARGE/i.test(String(x.deviceType || x.__typename)));
+  if (!dev) return [];
+  const q = await gql(`query { flexPlannedDispatches(deviceId: ${JSON.stringify(dev.id)}) { start end } }`);
+  if (q?.errors?.length && !q?.data) throw new Error(q.errors.map((e: any) => e.message).join("; "));
+  return (q?.data?.flexPlannedDispatches || []).map((x: any) => ({ start: new Date(x.start).toISOString(), end: new Date(x.end).toISOString() }))
+    .filter((x: any) => new Date(x.end).getTime() > Date.now());
+}
+async function followCar(log: string[]) {
+  const { data } = await sb.from("kv").select("key, value").in("key", ["follow_car", "follow_car_power", "follow_car_checked"]);
+  const m = Object.fromEntries((data || []).map((r: any) => [r.key, r.value]));
+  const { data: mine } = await sb.from("charge_windows").select("*").like("source_id", "car-%").in("status", ["scheduled", "active"]);
+  if (m.follow_car !== "on") { // switched off: stop anything this feature started
+    for (const w of mine || []) await sb.from("charge_windows").update({ status: w.status === "active" ? "cancel" : "cancelled", note: "Car-follow switched off" }).eq("id", w.id);
+    return;
+  }
+  if (m.follow_car_checked && Date.now() - Number(m.follow_car_checked) < 2 * 60_000) return; // check Octopus every 2 min
+  await sb.from("kv").upsert({ key: "follow_car_checked", value: String(Date.now()) });
+  if (!env("OCTOPUS_API_KEY") || !env("OCTOPUS_ACCOUNT")) { log.push("follow car: Octopus secrets missing"); return; }
+  const power = Number(m.follow_car_power || 1000);
+  let slots: { start: string; end: string }[];
+  try { slots = await carSlots(); } catch (e) { log.push("follow car: " + e); return; }
+  const id = (s: { start: string }) => "car-" + s.start;
+  // existing car windows: drop ones Octopus cancelled, stretch/shrink ones it changed
+  for (const w of mine || []) {
+    const s = slots.find((x) => id(x) === w.source_id);
+    if (!s) {
+      await sb.from("charge_windows").update({ status: w.status === "active" ? "cancel" : "cancelled", note: "Octopus dropped this car slot" }).eq("id", w.id);
+      log.push(`car slot gone ${w.source_id}`);
+    } else if (new Date(s.end).getTime() !== new Date(w.end_at).getTime()) {
+      // re-send with the new length if it's already running
+      await sb.from("charge_windows").update({ end_at: s.end, status: "scheduled", tries: 0 }).eq("id", w.id);
+      log.push(`car slot changed ${w.source_id}`);
+    }
+  }
+  // new slots: add a battery window unless one of your own windows already covers that time
+  const { data: others } = await sb.from("charge_windows").select("start_at, end_at, source_id").in("status", ["scheduled", "active"]);
+  for (const s of slots) {
+    if ((mine || []).some((w: any) => w.source_id === id(s))) continue;
+    const clash = (others || []).some((w: any) => !String(w.source_id || "").startsWith("car-") && new Date(w.start_at) < new Date(s.end) && new Date(w.end_at) > new Date(s.start));
+    if (clash) continue;
+    const { error } = await sb.from("charge_windows").upsert({ start_at: s.start, end_at: s.end, power_w: power, source_id: id(s), note: "With car smart charge" },
+      { onConflict: "source_id", ignoreDuplicates: true });
+    if (!error) log.push(`car slot added ${s.start}`);
+  }
+}
+
 async function tick() {
   const now = Date.now(), log: string[] = [];
+  await followCar(log);
   await autoSchedule(log);
   const { data: rows, error } = await sb.from("charge_windows").select("*")
     .in("status", ["scheduled", "active", "cancel"]).order("start_at");

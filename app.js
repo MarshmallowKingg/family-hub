@@ -1,7 +1,7 @@
 /* Family Hub — single-page app. Vanilla JS, no build step. */
 (function () {
   "use strict";
-  const APP_VERSION = "27"; // bump with version.json on every release so kiosks reload themselves
+  const APP_VERSION = "28"; // bump with version.json on every release so kiosks reload themselves
   const C = window.HUB_CONFIG;
   const FN_DEFAULT = { calendar: "icloud-calendar", travel: "travel", energy: "energy", charge: "charge-tick", octopus: "octopus" };
   const fn = (k) => (C.FUNCTIONS && C.FUNCTIONS[k]) || FN_DEFAULT[k];
@@ -59,7 +59,8 @@
         car: { device: { make: "Demo", model: "EV", state: "SMART_CONTROL_IN_PROGRESS", soc: 54 },
           planned: [{ start: new Date(+t0 + 4.5 * 3600000).toISOString(), end: new Date(+t0 + 6 * 3600000).toISOString(), kwh: 9.6 }], completed: [] } };
     },
-    async setAuto(on, power) { Local._set("auto", { on, power }); },
+    async setAuto(on, power) { Local._set("auto", { ...Local._get("auto", {}), on, power }); },
+    async setFollow(on, power) { Local._set("auto", { ...Local._get("auto", {}), followCar: on, followPower: power }); },
     async photos() { return Local._get("photos", []); },
     async addPhoto(blob) {
       const url = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
@@ -154,6 +155,10 @@
     },
     async setAuto(on, power) {
       const { error } = await Cloud.sb.functions.invoke(fn("octopus"), { body: { action: "setAuto", on, power } });
+      if (error) throw new Error(error.message);
+    },
+    async setFollow(on, power) {
+      const { error } = await Cloud.sb.functions.invoke(fn("octopus"), { body: { action: "setFollow", on, power } });
       if (error) throw new Error(error.message);
     },
     async exitCharge() {
@@ -441,6 +446,14 @@
     }
     else if (act === "cwadd") { const d = $("#cwDate").value; if (!(await addWindow(new Date(`${d}T${$("#cwStart").value}:00`), new Date(`${d}T${$("#cwEnd").value}:00`)))) return; }
     else if (act === "addfree") { if (!(await addWindow(new Date(a.dataset.s), new Date(a.dataset.e)))) return; }
+    else if (act === "followcar") {
+      const au = (S.oct && S.oct.auto) || {}, on = !au.followCar, power = au.followPower || 1000;
+      try {
+        await DB.setFollow(on, power); if (S.oct) S.oct.auto = { ...au, followCar: on, followPower: power };
+        toast(on ? "Battery will charge at 1 kW whenever the car does" : "Battery no longer follows the car");
+        DB.kickCharge().catch(() => {});
+      } catch (e) { toast("⚠️ " + e.message); }
+    }
     else if (act === "autofree") {
       const au = (S.oct && S.oct.auto) || { on: false, power: 3000 }, on = !au.on, power = +pref("hub_charge_w", "3000");
       try { await DB.setAuto(on, power); if (S.oct) S.oct.auto = { on, power }; toast(on ? "Free sessions will be charged automatically" : "Auto-charging off"); } catch (e) { toast("⚠️ " + e.message); }
@@ -700,7 +713,9 @@
     const fmt = (d) => { const a = new Date(d.start), b = new Date(d.end); return `${dayLabel(a).split(" · ")[0]} ${hm(a)}–${hm(b)}${d.kwh ? ` · ${d.kwh.toFixed(1)} kWh` : ""}`; };
     const now = new Date(), live = c.planned.find((d) => new Date(d.start) <= now && now < new Date(d.end));
     const name = [c.device.make, c.device.model].filter(Boolean).join(" ") || "Car";
-    return `<h3 class="sh">🚗 ${esc(name)} smart charging${c.device.soc != null ? ` · ${Math.round(c.device.soc)}%` : ""}</h3>
+    const au = (S.oct && S.oct.auto) || {}, fp = au.followPower || 1000;
+    const follow = `<div class="seg sm"><button class="${au.followCar ? "on" : ""}" data-act="followcar">${au.followCar ? "✓" : "○"} Charge home battery with the car (${fp / 1000} kW)</button></div>`;
+    return `${follow}<h3 class="sh">🚗 ${esc(name)} smart charging${c.device.soc != null ? ` · ${Math.round(c.device.soc)}%` : ""}</h3>
       ${live ? `<div class="cw active"><div><b>⚡ Charging now until ${hm(new Date(live.end))}</b><small>Whole home on the cheap rate during this slot</small></div></div>` : ""}
       ${c.planned.filter((d) => d !== live).map((d) => `<div class="cw scheduled"><div><b>${fmt(d)}</b><small>Planned by Octopus</small></div></div>`).join("") || (live ? "" : `<p class="empty">No charging planned right now. Plug in to get a schedule.</p>`)}
       ${c.completed.length ? `<p class="empty">Last 24 h: ${c.completed.length} slot${c.completed.length > 1 ? "s" : ""}, ${c.completed.reduce((t, d) => t + (d.kwh || 0), 0).toFixed(1)} kWh</p>` : ""}`;
@@ -713,7 +728,7 @@
     const upcoming = wins.filter((w) => ["scheduled", "active", "cancel"].includes(w.status));
     const past = wins.filter((w) => !["scheduled", "active", "cancel"].includes(w.status)).slice(-5).reverse();
     const fmtW = (w) => { const s = new Date(w.start_at), e = new Date(w.end_at); return `${dayLabel(s).split(" · ")[0]} ${hm(s)}–${hm(e)} · ${kw(w.power_w)}`; };
-    const row = (w, live) => `<div class="cw ${w.status}"><div><b>${fmtW(w)}</b><small>${STATUS[w.status] || w.status}${w.note ? " · " + esc(w.note) : ""}</small></div>${live ? `<button class="btn" data-act="cwcancel" data-id="${w.id}">${w.status === "active" ? "Stop" : "Cancel"}</button>` : ""}</div>`;
+    const row = (w, live) => `<div class="cw ${w.status}"><div><b>${String(w.source_id || "").startsWith("car-") ? "🚗 " : String(w.source_id || "").startsWith("octopus-free") ? "🆓 " : ""}${fmtW(w)}</b><small>${STATUS[w.status] || w.status}${w.note ? " · " + esc(w.note) : ""}</small></div>${live ? `<button class="btn" data-act="cwcancel" data-id="${w.id}">${w.status === "active" ? "Stop" : "Cancel"}</button>` : ""}</div>`;
     const h = Math.min(23, n.getHours() + 1), pw = pref("hub_charge_w", "3000");
     return `<div class="grid2 tall">
       <div class="col"><div class="card"><h2>⚡ Home energy</h2>${energyCards(S.energy)}</div>${octopusCard()}</div>

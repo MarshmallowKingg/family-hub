@@ -210,9 +210,10 @@ async function freeSessions() {
 }
 
 async function getAuto() {
-  const { data } = await admin.from("kv").select("key, value").in("key", ["auto_free", "auto_free_power"]);
+  const { data } = await admin.from("kv").select("key, value").in("key", ["auto_free", "auto_free_power", "follow_car", "follow_car_power"]);
   const m = Object.fromEntries((data || []).map((r: any) => [r.key, r.value]));
-  return { on: m.auto_free === "on", power: Number(m.auto_free_power || 3000) };
+  return { on: m.auto_free === "on", power: Number(m.auto_free_power || 3000),
+    followCar: m.follow_car === "on", followPower: Number(m.follow_car_power || 1000) };
 }
 
 Deno.serve(async (req) => {
@@ -221,6 +222,14 @@ Deno.serve(async (req) => {
   if (!(await isFamily(req))) return json({ error: "Not signed in" }, 401);
   try {
     const body = await req.json().catch(() => ({}));
+    if (body.action === "setFollow") {
+      await admin.from("kv").upsert([
+        { key: "follow_car", value: body.on ? "on" : "off" },
+        { key: "follow_car_power", value: String(Math.min(3500, Math.max(300, Number(body.power) || 1000))) },
+        { key: "follow_car_checked", value: "0" }, // check straight away
+      ]);
+      return json({ ok: true, auto: await getAuto() });
+    }
     if (body.action === "setAuto") {
       await admin.from("kv").upsert([
         { key: "auto_free", value: body.on ? "on" : "off" },
