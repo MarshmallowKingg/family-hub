@@ -128,6 +128,7 @@ async function followCar(log: string[]) {
   const id = (s: { start: string }) => "car-" + s.start;
   // existing car windows: drop ones Octopus cancelled, stretch/shrink ones it changed
   for (const w of mine || []) {
+    if (new Date(w.end_at).getTime() <= Date.now() + 60_000) continue; // finishing normally: tick marks it done
     const s = slots.find((x) => id(x) === w.source_id);
     if (!s) {
       await sb.from("charge_windows").update({ status: w.status === "active" ? "cancel" : "cancelled", note: "Octopus dropped this car slot" }).eq("id", w.id);
